@@ -1,0 +1,245 @@
+import os
+from dotenv import load_dotenv
+load_dotenv()
+
+from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+from langchain_community.vectorstores import FAISS
+from langchain_core.prompts import ChatPromptTemplate
+from collections import defaultdict
+
+# -----------------------------
+# CONTEXT GROUPING (PER FILE + PAGE)
+# -----------------------------
+def build_context_grouped(docs, max_chars=4000):
+    grouped = defaultdict(list)
+
+    for d in docs:
+        source = d.metadata.get("source", "Unknown")
+        page = d.metadata.get("page", "Unknown")
+        grouped[source].append(f"[Page {page}] {d.page_content}")
+
+    context_blocks = []
+    for src, chunks in grouped.items():
+        combined = " ".join(chunks)[:max_chars]
+        context_blocks.append(
+            f"DOCUMENT: {os.path.basename(src)}\n{combined}"
+        )
+
+    return "\n\n".join(context_blocks)
+
+# -----------------------------
+# CONFIG
+# -----------------------------
+DB_DIR = "faiss_risk_test"
+RELEVANCE_THRESHOLD = 2.0
+AMC_ROOT_KEYWORD = "AMC Dropbox"
+
+# -----------------------------
+# LOAD VECTOR DB
+# -----------------------------
+embeddings = OpenAIEmbeddings()
+
+db = FAISS.load_local(
+    DB_DIR,
+    embeddings,
+    allow_dangerous_deserialization=True
+)
+
+# -----------------------------
+# LLM
+# -----------------------------
+llm = ChatOpenAI(
+    model="gpt-4o-mini",
+    temperature=0
+)
+
+# -----------------------------
+# PROMPTS
+# -----------------------------
+rag_prompt = ChatPromptTemplate.from_messages([
+    (
+        "system",
+        """
+You are an AMC internal aviation compliance AI.
+
+STRICT RULES:
+- Answer ONLY from the provided documents.
+- Every factual statement MUST come from the documents.
+- If a detail is not explicitly written, say:
+  "Information not explicitly stated in the documents."
+- Do NOT infer names, dates, or responsibilities.
+- Be precise and concise.
+"""
+    ),
+    (
+        "human",
+        """
+Question:
+{question}
+
+Verified document excerpts:
+{context}
+
+Answer:
+"""
+    )
+])
+
+general_prompt = ChatPromptTemplate.from_messages([
+    ("system", "You are a general AI assistant."),
+    ("human", "{question}")
+])
+
+# -----------------------------
+# PATH FORMATTER
+# -----------------------------
+def format_full_path(path: str) -> str:
+    if not path:
+        return "Unknown document"
+
+    path = path.replace("/", "\\")
+
+    if AMC_ROOT_KEYWORD in path:
+        path = path.split(AMC_ROOT_KEYWORD, 1)[1]
+        path = AMC_ROOT_KEYWORD + path
+
+    return path
+
+# -----------------------------
+# DOCUMENT HINT DETECTION
+# -----------------------------
+def extract_document_hint(question: str):
+    tokens = question.lower().replace("_", " ").split()
+    for t in tokens:
+        if any(x in t for x in ["2022", "2023", "2024", "b300", "fl-502", "risk"]):
+            return t
+    return None
+
+# -----------------------------
+# RESPONSE HELPERS
+# -----------------------------
+def general_answer(question: str) -> str:
+    response = llm.invoke(
+        general_prompt.format_messages(question=question)
+    )
+    return f"""
+⚠️ GENERAL KNOWLEDGE RESPONSE
+(Not based on AMC documents)
+
+{response.content}
+"""
+
+def document_answer(text: str, citations: dict) -> str:
+    citation_lines = []
+    for src, pages in citations.items():
+        pages_sorted = sorted(pages)
+        citation_lines.append(
+            f"- {src} (Pages: {', '.join(map(str, pages_sorted))})"
+        )
+
+    return f"""
+✅ AMC DOCUMENT-BASED RESPONSE
+
+{text}
+
+📚 Exact Citations (Page-level):
+{chr(10).join(citation_lines)}
+"""
+
+# -----------------------------
+# RELEVANCE FILTER
+# -----------------------------
+def filter_relevant_docs(results, threshold):
+    # FAISS score: lower = better
+    return [(doc, score) for doc, score in results if score <= threshold]
+
+
+def prioritize_by_filename(docs, filename_hint):
+    """Move chunks from specific file to the front"""
+    priority = []
+    others = []
+    
+    for doc in docs:
+        source = doc.metadata.get("source", "").lower()
+        if filename_hint in source:
+            priority.append(doc)
+        else:
+            others.append(doc)
+    
+    return priority + others
+
+# -----------------------------
+# ASK FUNCTION (FIXED)
+# -----------------------------
+def ask_ai(question: str) -> str:
+    results = db.similarity_search_with_score(question, k=50)
+
+    if not results:
+        return general_answer(question)
+
+    hint = extract_document_hint(question)
+
+    # 🔒 DOCUMENT LOCK (CRITICAL FIX)
+    if hint:
+        locked = [
+            (doc, score)
+            for doc, score in results
+            if hint in doc.metadata.get("source", "").lower()
+        ]
+
+        if not locked:
+            return """
+❌ DOCUMENT-SCOPED QUERY
+
+The specified document was not found or does not contain the requested information.
+"""
+        results = locked
+
+    # 🔎 Precision filtering
+    filtered = filter_relevant_docs(results, RELEVANCE_THRESHOLD)
+
+    if not filtered:
+        return general_answer(question)
+
+    docs = [doc for doc, _ in filtered[:20]]
+    
+    print(f"\n🔍 DEBUG: Retrieved {len(docs)} chunks")
+    print("First 5 chunk previews:")
+    for i, doc in enumerate(docs[:5]):
+        print(f"\nChunk {i+1}: {doc.page_content[:150]}...")
+    print("\n")
+    
+    context = build_context_grouped(docs)
+    
+    print(f"📊 Context sent to LLM: {len(context)} characters")
+    print(f"Context preview:\n{context[:500]}...\n")
+
+    response = llm.invoke(
+        rag_prompt.format_messages(
+            question=question,
+            context=context
+        )
+    )
+
+    # 📌 PAGE-LEVEL CITATIONS
+    citations = defaultdict(set)
+    for d in docs:
+        src = format_full_path(d.metadata.get("source"))
+        page = d.metadata.get("page", "Unknown")
+        citations[src].add(page)
+
+    return document_answer(response.content, citations)
+
+# -----------------------------
+# CLI LOOP
+# -----------------------------
+if __name__ == "__main__":
+    print("\n✈️ AMC AI Assistant (Enterprise RAG)")
+    print("Type 'exit' to quit\n")
+
+    while True:
+        q = input("Ask a question: ").strip()
+        if q.lower() in {"exit", "quit"}:
+            break
+
+        print(ask_ai(q))
